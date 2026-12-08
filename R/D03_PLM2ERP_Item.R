@@ -1488,6 +1488,11 @@ Item_readIntoERP_One <- function(conn=conn_vm_erp_test(),
                                  PLMBatchnum
 
 ){
+  # 物料属性为空时，后续分配编码/拼 SQL 全都会出错，这里提前拦住
+  if (is.na(MProp) || !nzchar(trimws(as.character(MProp)))) {
+    stop(sprintf("物料[%s] 的物料属性(MProp)为空：请先在中台补齐物料属性（自制/外购/委外加工）后再同步。", MCode), call. = FALSE)
+  }
+
   #写入代码：
   #处理一行物料信息
   #外购与委外都没有成本对象
@@ -1495,9 +1500,9 @@ Item_readIntoERP_One <- function(conn=conn_vm_erp_test(),
   FItemId = item_GetInterId(conn_erp = conn,FItemNumber = MCode)
   #读取传过来的信息
   res <- Item_ReadItem_One(conn = conn,MCode = MCode,MProp = MProp,PLMBatchnum = PLMBatchnum)
-  #print('step1 ')
-  #print(res)
-  #print(FItemId)
+  print('step1 ')
+  print(res)
+  print(FItemId)
   if(FItemId >0){
     #物料已经存在
     #说明物料编码已经存在修改相关的信息即可
@@ -1524,15 +1529,21 @@ Item_readIntoERP_One <- function(conn=conn_vm_erp_test(),
   }else{
     #物料不存在
     #传入新分配的物料编码
-    #print('s1')
+    print('s1')
     FNumber = Item_getUnAllocateNumber(conn = conn,MProp = MProp)
-    #print('s1')
-    #print(FNumber)
+    if (is.null(FNumber) || length(FNumber) == 0 || is.na(FNumber) || !nzchar(as.character(FNumber))) {
+      stop(sprintf("物料[%s] 没有可分配的物料编码（属性='%s'）：请检查 t_item_rdsroom 中 FFlag=0、FItemClassId=4 的号码是否已用完。", MCode, MProp), call. = FALSE)
+    }
+    print('s1')
+    print(FNumber)
     #分配数据
     res$FNumber <-  FNumber
     res$FBatchNo <- PLMBatchnum
     res$FIsdo <- 0
     FItemId <- Item_getUnAllocateItemId(conn = conn,FNumber = FNumber)
+    if (is.null(FItemId) || length(FItemId) == 0 || is.na(FItemId)) {
+      stop(sprintf("物料编码[%s] 在 t_item_rdsroom 中取不到 FItemID。", FNumber), call. = FALSE)
+    }
     res$FItemId <- FItemId
     #上级物料编码
     res$FParentNumber <- mdmpkg::mdm_getParentNumber(MCode)
@@ -1691,7 +1702,11 @@ and a.FParentID  <> b.FParentID")
       #成本对象的处理
       FParentItemID_obj = Item_GetParentItemId_costObj(conn = conn,MCode = MCode)
       FItemId_obj = Item_getItemID_costObj(conn=conn,FNumber = FNumber )
-      sql_obj_rds <- paste0("update  a set  a.FNumber =  '",MCode,"' ,a.FName=   '",res$MName,"'  ,  a.fparentid =  ",FParentItemID_obj,"   from t_item_rds a
+      if (is.null(FItemId_obj) || length(FItemId_obj) == 0 || is.na(FItemId_obj) || FItemId_obj == 0) {
+        stop(sprintf("物料[%s]（预分配号 %s）找不到成本对象占位行：t_item_rdsRoom 中没有 FPropType='自制' 且 FItemClassId=2001 且 FNumber='%s' 的记录",
+                     MCode, FNumber, FNumber), call. = FALSE)
+      }
+      sql_obj_rds <- paste0("update  a set  a.FNumber =  '",MCode,"' ,a.FName=   '",Item_sql_escape(res$MName),"'  ,  a.fparentid =  ",FParentItemID_obj,"   from t_item_rds a
                             where a.FItemId =  ",FItemId_obj)
       tsda::sql_update(conn,sql_str = sql_obj_rds)
       #wirte back
@@ -1746,7 +1761,7 @@ and a.FParentID  <> b.FParentID")
 		   where fitemid = ",FItemId_obj)
       tsda::sql_update(conn,sql_str = sql_obj_pushBack)
       # 更新成本对象表
-      sql_obj_table <- paste0("update  a set  a.FNumber =  '",MCode,"' ,a.FName=   '",res$MName,"'  ,  a.fparentid =  ",FParentItemID_obj,"   from cbCostObj a
+      sql_obj_table <- paste0("update  a set  a.FNumber =  '",MCode,"' ,a.FName=   '",Item_sql_escape(res$MName),"'  ,  a.fparentid =  ",FParentItemID_obj,"   from cbCostObj a
                             where a.FItemId =  ",FItemId_obj)
       tsda::sql_update(conn,sql_str = sql_obj_table)
 
@@ -1796,10 +1811,11 @@ Item_readIntoERP_ALL <- function(conn=conn_vm_erp_test()){
       MProp <-  item_list$MProp[i]
       PLMBatchnum <- item_list$PLMBatchnum[i]
 
-      #写入物料,增加容错错误
-      try({
-        Item_readIntoERP_One(conn=conn,MCode = MCode,MProp = MProp,PLMBatchnum = PLMBatchnum)
-      })
+      #写入物料,单条失败不影响其它物料，但把原因打印出来
+      tryCatch(
+        Item_readIntoERP_One(conn=conn,MCode = MCode,MProp = MProp,PLMBatchnum = PLMBatchnum),
+        error = function(e) message(sprintf("[跳过] 物料 %s：%s", MCode, conditionMessage(e)))
+      )
 
 
 
@@ -1849,3 +1865,122 @@ item_debug_clear <- function(conn=conn_vm_erp_test(),FNumber='3.02.02.001293') {
 
 
 
+
+
+# ============================================================
+# 2026-12-01 新增：SQL 字符串转义
+#   原因：物料名称里带英文单引号（如 2.226.01.00056 名称含 100'）时，
+#         原代码直接把名称拼进 SQL，导致字符串提前闭合，UPDATE 语法错误，
+#         成本对象那三步全部静默失败（物料已建，成本对象没建）。
+# ============================================================
+#' SQL 字符串转义（把单引号翻倍）
+#'
+#' @param x 字符向量
+#'
+#' @return 转义后的字符向量
+#' @export
+#'
+#' @examples
+#' Item_sql_escape("abc'd")
+Item_sql_escape <- function(x) {
+  x <- as.character(x)
+  x[is.na(x)] <- ""
+  gsub("'", "''", x, fixed = TRUE)
+}
+
+
+# ============================================================
+# 批量补建缺失的成本对象（默认只打印 SQL，不执行）
+#   适用：物料已存在、但 t_item 里没有 FItemClassID=2001 的成本对象
+# ============================================================
+#' 批量补建缺失的成本对象
+#'
+#' @param conn ERP 连接
+#' @param MCode 指定物料编码（向量），NULL 表示全部缺失的
+#' @param dryRun TRUE 只打印 SQL；FALSE 才真正执行
+#'
+#' @return 缺失清单（data.frame），不可见返回
+#' @export
+#'
+#' @examples
+#' Item_costObj_repair(conn = conn_vm_erp_prd2())
+#' Item_costObj_repair(conn = conn_vm_erp_prd2(), dryRun = FALSE)
+Item_costObj_repair <- function(conn = conn_vm_erp_test(), MCode = NULL, dryRun = TRUE) {
+
+  filter_code <- ""
+  if (!is.null(MCode) && length(MCode) > 0) {
+    filter_code <- paste0(" and r.FNumber_New in ('", paste(Item_sql_escape(MCode), collapse = "','"), "')" )
+  }
+
+  sql_list <- paste0(
+    "select r.FNumber_New as MCode, r.FItemID as CostItemID, r.FNumber as RoomNumber, r.FPropType" ,
+    "  from t_item_rdsRoom r" ,
+    " where r.FItemClassID = 2001" ,
+    "   and r.FPropType = '自制'" ,
+    "   and ltrim(rtrim(isnull(r.FNumber_New, ''))) <> ''" ,
+    "   and not exists (select 1 from t_item t where t.FItemClassID = 2001 and t.FNumber = r.FNumber_New)" ,
+    filter_code,
+    " order by r.FNumber_New")
+
+  items <- tsda::sql_select(conn, sql_list)
+  if (is.null(items) || nrow(items) == 0) {
+    message("没有需要补建的成本对象")
+    return(invisible(items))
+  }
+
+  # 同一物料可能被重复分配过（有多条 2001 占位行），只保留第一条，避免建出重复成本对象
+  n_dup <- sum(duplicated(items$MCode))
+  if (n_dup > 0) {
+    message(sprintf("注意：有 %d 条重复分配的占位行，将按物料编码去重后处理", n_dup))
+    items <- items[!duplicated(items$MCode), , drop = FALSE]
+  }
+
+  col_names <- c("FItemID","FItemClassID","FExternID","FNumber","FParentID","FLevel","FDetail","FName",
+                 "FUnUsed","FBrNo","FFullNumber","FDiff","FDeleted","FShortNumber","FFullName",
+                 "UUID","FGRCommonID","FSystemType","FUseSign","FChkUserID","FAccessory","FGrControl","FHavePicture")
+  cols_ins <- paste0("(", paste0("[", col_names, "]", collapse = ","), ")")   # INSERT 用：带方括号、带外层括号
+  cols_sel <- paste0(col_names, collapse = ",")                               # SELECT 用：纯列名，不能带括号
+
+  n_ok <- 0; n_skip <- 0
+  for (i in seq_len(nrow(items))) {
+    mc  <- items$MCode[i]
+    cid <- items$CostItemID[i]
+
+    nm <- tsda::sql_select(conn, paste0("select FName from t_ICItem where FNumber = '", Item_sql_escape(mc), "'"))
+    if (is.null(nm) || nrow(nm) == 0) {
+      message(sprintf("[跳过] %s：t_ICItem 里找不到物料", mc)); n_skip <- n_skip + 1; next
+    }
+    mname <- Item_sql_escape(nm$FName[1])
+
+    pid <- Item_GetParentItemId_costObj(conn = conn, MCode = mc)
+    if (length(pid) == 0 || is.na(pid[1]) || pid[1] == 0) {
+      message(sprintf("[跳过] %s：找不到成本对象组（mdm_getParentNumber 未命中）", mc)); n_skip <- n_skip + 1; next
+    }
+    pid <- pid[1]
+
+    sql1 <- paste0("update t_item_rds set FNumber = '", mc, "', FName = '", mname, "', FParentID = ", pid, " where FItemID = ", cid)
+    sql2 <- paste0("insert into t_item ", cols_ins, " select ", cols_sel, " from t_item_rds where FItemID = ", cid)
+    sql3 <- paste0("update cbCostObj set FNumber = '", mc, "', FName = '", mname, "', FParentID = ", pid, " where FItemID = ", cid)
+
+    if (isTRUE(dryRun)) {
+      cat("---- ", mc, " (costItemId=", cid, ") ----\n", sep = "")
+      cat(sql1, "\n", sql2, "\n", sql3, "\n\n", sep = "")
+    } else {
+      ok <- TRUE
+      for (q in c(sql1, sql2, sql3)) {
+        r <- try(tsda::sql_update(conn, sql_str = q), silent = TRUE)
+        if (inherits(r, "try-error")) {
+          message(sprintf("[失败] %s：%s", mc, as.character(r))); ok <- FALSE; break
+        }
+      }
+      if (ok) { n_ok <- n_ok + 1 } else { n_skip <- n_skip + 1 }
+    }
+  }
+
+  if (!isTRUE(dryRun)) {
+    message(sprintf("补建完成：成功 %d 条，跳过 %d 条", n_ok, n_skip))
+  } else {
+    message(sprintf("预览：共 %d 条待补（未执行，dryRun = FALSE 才写库）", nrow(items)))
+  }
+  return(invisible(items))
+}
